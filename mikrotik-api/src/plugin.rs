@@ -1,13 +1,15 @@
 use crate::dns_log;
-use crate::mikrotik_api::{AddOutcome, PipelineEntry, RosClient};
+use crate::mikrotik_api::{AddOutcome, PipelineEntry, RosClient, SetEntry};
 use crate::smartdns::*;
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::CString;
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::thread;
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -18,23 +20,34 @@ const IPV6_PATH: &str = "/ipv6/firewall/address-list";
 const DEFAULT_PORT: u16 = 8728;
 const DEFAULT_SSL_PORT: u16 = 8729;
 const QUEUE_CAPACITY: usize = 65536;
-const FLUSH_INTERVAL_MS: u64 = 200;
+const FLUSH_INTERVAL_MS: u64 = 50;
 const PIPELINE_SIZE: usize = 64;
 const RECONNECT_MIN_DELAY_SECS: u64 = 1;
 const RECONNECT_MAX_DELAY_SECS: u64 = 30;
+const LOCAL_CACHE_MAX_ENTRIES: usize = 100_000;
+const CACHE_CLEANUP_INTERVAL_SECS: u64 = 30;
 /// Minimum TTL to add an entry. Entries with TTL below this are skipped
 /// because they'd expire almost immediately and create unnecessary churn.
 const MIN_TTL_SECS: u32 = 3;
 
-/// When a MikroTik address-list entry already exists (RouterOS returns
-/// `Duplicate` on `add`), the `add` command does NOT refresh its timeout.
-/// If the timeout we want to set diverges from the estimated remaining
-/// timeout (tracked in local_cache) by more than this threshold (in seconds),
-/// we must issue an explicit `set` to refresh it. Without this, local_cache
-/// would believe the entry still has enough lifetime and skip all future
-/// updates, leaving the firewall entry to expire while the DNS cache is still
-/// valid ("DNS has it, firewall doesn't").
-const TIMEOUT_REFRESH_THRESHOLD_SECS: u32 = 3;
+/// Last state confirmed in MikroTik. The key is (group, ip); the value records
+/// only RouterOS `.id` and the timeout baseline. Domain is carried by jobs,
+/// since multiple domains may resolve to the same (group, ip).
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    ttl: u32,
+    added_at: Instant,
+    entry_id: Option<String>,
+}
+
+impl CacheEntry {
+    fn remaining_ttl(&self) -> u32 {
+        self.ttl
+            .saturating_sub(self.added_at.elapsed().as_secs() as u32)
+    }
+}
+
+type LocalCache = Arc<StdMutex<HashMap<(String, String), CacheEntry>>>;
 
 /// Resolved result — IP and TTL are looked up from cache on the C callback thread.
 #[derive(Clone, Debug)]
@@ -44,6 +57,25 @@ struct ResolvedJob {
     ip: String,
     ttl: u32,
     qtype: i32,
+}
+
+#[derive(Clone, Debug)]
+struct AddJob {
+    key: (String, String),
+    ttl: u32,
+    qtype: i32,
+    domain: String,
+}
+
+#[derive(Clone, Debug)]
+struct SetJob {
+    key: (String, String),
+    ttl: u32,
+    qtype: i32,
+    domain: String,
+    // None means the entry already exists in MikroTik but its .id is unknown;
+    // the set worker must resolve it with find before issuing set.
+    entry_id: Option<String>,
 }
 
 pub struct MikrotikPluginConfig {
@@ -69,6 +101,7 @@ pub struct MikrotikPlugin {
     tx: StdMutex<Option<mpsc::Sender<ResolvedJob>>>,
     runtime: Arc<Runtime>,
     rx: StdMutex<Option<mpsc::Receiver<ResolvedJob>>>,
+    local_cache: LocalCache,
     stopped: AtomicBool,
 }
 
@@ -88,6 +121,7 @@ impl MikrotikPlugin {
             tx: StdMutex::new(Some(tx)),
             runtime: Arc::new(rt),
             rx: StdMutex::new(Some(rx)),
+            local_cache: Arc::new(StdMutex::new(HashMap::new())),
             stopped: AtomicBool::new(false),
         });
 
@@ -139,8 +173,66 @@ impl MikrotikPlugin {
 
         let rx = self.rx.lock().unwrap().take();
         if let Some(rx) = rx {
+            let local_cache = self.local_cache.clone();
+            let (add_tx, add_rx) = mpsc::channel::<AddJob>(QUEUE_CAPACITY);
+            let (set_tx, set_rx) = mpsc::channel::<SetJob>(QUEUE_CAPACITY);
+
+            let add_host = host.clone();
+            let add_user = username.clone();
+            let add_pass = password.clone();
+            let add_cache = local_cache.clone();
+            let duplicate_set_tx = set_tx.clone();
+            thread::Builder::new()
+                .name("mikrotik-add".into())
+                .spawn(move || {
+                    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+                    rt.block_on(add_worker(
+                        add_rx,
+                        duplicate_set_tx,
+                        add_host,
+                        port,
+                        add_user,
+                        add_pass,
+                        add_cache,
+                    ));
+                })?;
+
+            let set_host = host.clone();
+            let set_user = username.clone();
+            let set_pass = password.clone();
+            let set_cache = local_cache.clone();
+            thread::Builder::new()
+                .name("mikrotik-set".into())
+                .spawn(move || {
+                    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+                    rt.block_on(set_worker(set_rx, set_host, port, set_user, set_pass, set_cache));
+                })?;
+
+            let cleanup_cache = local_cache.clone();
             self.runtime.spawn(async move {
-                worker(rx, host, port, username, password).await;
+                loop {
+                    sleep(Duration::from_secs(CACHE_CLEANUP_INTERVAL_SECS)).await;
+                    let removed = prune_local_cache(&cleanup_cache);
+                    if removed > 0 {
+                        let (before_capacity, after_capacity) = {
+                            let mut cache = cleanup_cache.lock().unwrap();
+                            let before_capacity = cache.capacity();
+                            cache.shrink_to_fit();
+                            (before_capacity, cache.capacity())
+                        };
+                        dns_log!(
+                            LogLevel::INFO,
+                            "mikrotik-api: cleaned {} expired local cache entries, capacity {} -> {}",
+                            removed,
+                            before_capacity,
+                            after_capacity
+                        );
+                    }
+                }
+            });
+
+            self.runtime.spawn(async move {
+                dispatch_jobs(rx, add_tx, set_tx, local_cache).await;
             });
         }
 
@@ -149,8 +241,8 @@ impl MikrotikPlugin {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
-        // Drop the sender to close the channel, causing the worker's
-        // rx.recv() to return None and exit.
+        // Drop the sender to close the channel, causing the dispatch task to
+        // exit; dropping its add/set senders then closes both worker channels.
         self.tx.lock().unwrap().take();
     }
 
@@ -208,23 +300,18 @@ impl MikrotikPlugin {
     }
 }
 
-/// Worker loop: receives resolved jobs, batches, deduplicates, and sends to Mikrotik.
-/// Runs as a single async task — all RouterOS I/O is serialised through here.
-async fn worker(
+/// Collect resolved jobs, deduplicate them, and classify each key strictly from
+/// the local cache:
+/// - no cache entry -> add
+/// - enough remaining TTL -> skip
+/// - cached entry with insufficient TTL -> set by cached RouterOS `.id`
+async fn dispatch_jobs(
     mut rx: mpsc::Receiver<ResolvedJob>,
-    host: String,
-    port: u16,
-    username: String,
-    password: String,
+    add_tx: mpsc::Sender<AddJob>,
+    set_tx: mpsc::Sender<SetJob>,
+    local_cache: LocalCache,
 ) {
-    let mut client: Option<RosClient> = None;
-    let mut reconnect_delay = RECONNECT_MIN_DELAY_SECS;
-    // Local cache: tracks (group, ip) -> (ttl_sent, added_at) as last confirmed in Mikrotik.
-    // Allows skipping add for entries that already exist with sufficient remaining TTL.
-    let mut local_cache: HashMap<(String, String), (u32, Instant)> = HashMap::new();
-
     loop {
-        // Phase 1: Collect batch within flush interval
         let mut batch: HashMap<(String, String), (u32, i32, String)> = HashMap::new();
         let deadline = Instant::now() + Duration::from_millis(FLUSH_INTERVAL_MS);
 
@@ -243,8 +330,8 @@ async fn worker(
                         }
                     }
                 }
-                Ok(None) => return, // channel closed — shutdown
-                Err(_) => break,   // deadline reached
+                Ok(None) => return,
+                Err(_) => break,
             }
         }
 
@@ -252,41 +339,154 @@ async fn worker(
             continue;
         }
 
-        // Phase 2: Filter with local cache and minimum TTL.
-        // - Skip entries whose MikroTik entry still has enough remaining TTL.
-        // - Skip entries with TTL below MIN_TTL_SECS (would expire too quickly).
-        batch.retain(|key, (ttl, _, _)| {
-            if *ttl < MIN_TTL_SECS {
-                return false;
-            }
-            match local_cache.get(key) {
-                Some((cached_ttl, added_at)) => {
-                    let elapsed = added_at.elapsed().as_secs() as u32;
-                    let remaining = cached_ttl.saturating_sub(elapsed);
-                    // Skip if the MikroTik entry still has enough time remaining
-                    remaining < *ttl
+        let mut add_jobs = HashMap::new();
+        let mut set_jobs = HashMap::new();
+
+        {
+            let mut cache = local_cache.lock().unwrap();
+            for (key, (ttl, qtype, domain)) in batch {
+                if ttl < MIN_TTL_SECS {
+                    continue;
                 }
-                None => true,
-            }
-        });
 
-        if batch.is_empty() {
-            continue;
+                let cached = cache
+                    .get(&key)
+                    .map(|entry| (entry.remaining_ttl(), entry.entry_id.clone()));
+
+                match cached {
+                    Some((remaining, entry_id)) => {
+                        if remaining == 0 {
+                            cache.remove(&key);
+                            add_jobs.insert(
+                                key.clone(),
+                                AddJob {
+                                    key,
+                                    ttl,
+                                    qtype,
+                                    domain,
+                                },
+                            );
+                            continue;
+                        }
+                        // Multiple domains may share the same (group, ip).
+                        // Keeping the longer timeout means a shorter-TTL domain
+                        // never shortens an already cached entry.
+                        if remaining >= ttl {
+                            continue;
+                        }
+
+                        match entry_id {
+                            Some(entry_id) => {
+                                set_jobs.insert(
+                                    key.clone(),
+                                    SetJob {
+                                        key,
+                                        ttl,
+                                        qtype,
+                                        domain,
+                                        entry_id: Some(entry_id),
+                                    },
+                                );
+                            }
+                            None => {
+                                add_jobs.insert(
+                                    key.clone(),
+                                    AddJob {
+                                        key,
+                                        ttl,
+                                        qtype,
+                                        domain,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        add_jobs.insert(
+                            key.clone(),
+                            AddJob {
+                                key,
+                                ttl,
+                                qtype,
+                                domain,
+                            },
+                        );
+                    }
+                }
+            }
         }
 
-        // Phase 3: Ensure connection
+        let send_adds = async {
+            for job in add_jobs.into_values() {
+                if add_tx.send(job).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        };
+        let send_sets = async {
+            for job in set_jobs.into_values() {
+                if set_tx.send(job).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        };
+        let (adds_ok, sets_ok) = tokio::join!(send_adds, send_sets);
+        if !adds_ok || !sets_ok {
+            return;
+        }
+    }
+}
+
+async fn collect_add_batch(rx: &mut mpsc::Receiver<AddJob>) -> Option<Vec<AddJob>> {
+    let first = rx.recv().await?;
+    let mut jobs = Vec::with_capacity(PIPELINE_SIZE);
+    jobs.push(first);
+    while jobs.len() < PIPELINE_SIZE {
+        match rx.try_recv() {
+            Ok(job) => jobs.push(job),
+            Err(_) => break,
+        }
+    }
+    Some(jobs)
+}
+
+async fn collect_set_batch(rx: &mut mpsc::Receiver<SetJob>) -> Option<Vec<SetJob>> {
+    let first = rx.recv().await?;
+    let mut jobs = Vec::with_capacity(PIPELINE_SIZE);
+    jobs.push(first);
+    while jobs.len() < PIPELINE_SIZE {
+        match rx.try_recv() {
+            Ok(job) => jobs.push(job),
+            Err(_) => break,
+        }
+    }
+    Some(jobs)
+}
+
+/// Dedicated add worker. Owns its own RouterOS connection.
+async fn add_worker(
+    mut rx: mpsc::Receiver<AddJob>,
+    set_tx: mpsc::Sender<SetJob>,
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    local_cache: LocalCache,
+) {
+    let mut client: Option<RosClient> = None;
+    let mut reconnect_delay = RECONNECT_MIN_DELAY_SECS;
+
+    while let Some(jobs) = collect_add_batch(&mut rx).await {
         if client.is_none() {
             match RosClient::connect_and_login(&host, port, &username, &password).await {
                 Ok(c) => {
                     client = Some(c);
                     reconnect_delay = RECONNECT_MIN_DELAY_SECS;
-                    // Local cache may be stale after reconnect; clear and rebuild.
-                    // Entries already in Mikrotik will produce Duplicate and be re-cached.
-                    local_cache.clear();
-                    dns_log!(LogLevel::INFO, "mikrotik-api: connected to {}:{}", host, port);
                 }
                 Err(e) => {
-                    dns_log!(LogLevel::ERROR, "mikrotik-api: connect failed: {}", e);
+                    dns_log!(LogLevel::ERROR, "mikrotik-api: add worker connect failed: {}", e);
                     sleep(Duration::from_secs(reconnect_delay)).await;
                     reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY_SECS);
                     continue;
@@ -294,160 +494,319 @@ async fn worker(
             }
         }
 
-        // Phase 4: Pipeline-add entries in chunks
-        let entries: Vec<_> = batch.into_iter().collect();
-        let mut cache_updates: Vec<((String, String), u32)> = Vec::new();
-        // Entries that already exist (Duplicate) but whose timeout needs to be
-        // refreshed via an explicit `set` (see TIMEOUT_REFRESH_THRESHOLD_SECS).
-        let mut refresh_list: Vec<((String, String), u32, String)> = Vec::new();
+        let pipeline_entries: Vec<PipelineEntry<'_>> = jobs
+            .iter()
+            .map(|job| PipelineEntry {
+                ip_path: ip_path(job.qtype),
+                list: &job.key.0,
+                address: &job.key.1,
+                domain: &job.domain,
+                ttl: job.ttl,
+            })
+            .collect();
+
+        let results = client.as_ref().unwrap().pipeline_add(&pipeline_entries).await;
+        let now = Instant::now();
         let mut connection_ok = true;
 
-        for chunk in entries.chunks(PIPELINE_SIZE) {
-            let pipeline_entries: Vec<PipelineEntry> = chunk
-                .iter()
-                .map(|((group, ip), (ttl, qtype, domain))| {
-                    let ip_path = if *qtype == DNS_T_A {
-                        IPV4_PATH
-                    } else {
-                        IPV6_PATH
+        for (job, result) in jobs.iter().zip(results.iter()) {
+            match result {
+                Ok(AddOutcome::Added { entry_id }) => {
+                    local_cache.lock().unwrap().insert(
+                        job.key.clone(),
+                        CacheEntry {
+                            ttl: job.ttl,
+                            added_at: now,
+                            entry_id: entry_id.clone(),
+                        },
+                    );
+                }
+                Ok(AddOutcome::Duplicate) => {
+                    // Do not spend add-worker time on find/set. Hand the duplicate
+                    // to the set worker, which resolves the id and refreshes TTL.
+                    let set_job = SetJob {
+                        key: job.key.clone(),
+                        ttl: job.ttl,
+                        qtype: job.qtype,
+                        domain: job.domain.clone(),
+                        entry_id: None,
                     };
-                    PipelineEntry {
-                        ip_path,
-                        list: group,
-                        address: ip,
-                        domain,
-                        ttl: *ttl,
-                    }
-                })
-                .collect();
-
-            let results = client.as_ref().unwrap().pipeline_add(&pipeline_entries).await;
-
-            for ((((group, ip), (ttl, _, _)), result), pe) in
-                chunk.iter().zip(results.iter()).zip(pipeline_entries.iter())
-            {
-                match result {
-                    Ok(AddOutcome::Added) => {
-                        cache_updates.push(((group.clone(), ip.clone()), *ttl));
-                    }
-                    Ok(AddOutcome::Duplicate) => {
-                        // RouterOS `add` does NOT refresh the timeout of an
-                        // existing entry. If the timeout we want to set diverges
-                        // from the estimated remaining timeout by more than the
-                        // threshold, force a `set` so the firewall entry does not
-                        // expire early while the DNS cache is still valid —
-                        // otherwise local_cache would keep skipping future
-                        // updates and we'd end up with "DNS has it, firewall
-                        // doesn't".
-                        let needs_refresh = match local_cache.get(&(group.clone(), ip.clone())) {
-                            Some((cached_ttl, added_at)) => {
-                                let elapsed = added_at.elapsed().as_secs() as u32;
-                                let remaining = cached_ttl.saturating_sub(elapsed);
-                                let diff = if *ttl > remaining {
-                                    *ttl - remaining
-                                } else {
-                                    remaining - *ttl
-                                };
-                                diff > TIMEOUT_REFRESH_THRESHOLD_SECS
-                            }
-                            None => true,
-                        };
-                        cache_updates.push(((group.clone(), ip.clone()), *ttl));
-                        if needs_refresh {
-                            refresh_list.push((
-                                (group.clone(), ip.clone()),
-                                *ttl,
-                                pe.ip_path.to_string(),
-                            ));
+                    match set_tx.try_send(set_job) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            dns_log!(
+                                LogLevel::DEBUG,
+                                "mikrotik-api: set queue full, duplicate handoff dropped for {}/{}",
+                                job.key.0,
+                                job.key.1
+                            );
+                            local_cache.lock().unwrap().insert(
+                                job.key.clone(),
+                                CacheEntry {
+                                    ttl: job.ttl,
+                                    added_at: now,
+                                    entry_id: None,
+                                },
+                            );
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            dns_log!(
+                                LogLevel::ERROR,
+                                "mikrotik-api: set queue closed, duplicate handoff dropped for {}/{}",
+                                job.key.0,
+                                job.key.1
+                            );
+                            local_cache.lock().unwrap().insert(
+                                job.key.clone(),
+                                CacheEntry {
+                                    ttl: job.ttl,
+                                    added_at: now,
+                                    entry_id: None,
+                                },
+                            );
                         }
                     }
-                    Err(e) => {
+                }
+                Err(e) => {
+                    if is_command_rejection(&e) {
                         dns_log!(
-                            LogLevel::WARN,
+                            LogLevel::DEBUG,
+                            "mikrotik-api: add rejected for {}/{}: {}",
+                            job.key.0,
+                            job.key.1,
+                            e
+                        );
+                    } else {
+                        dns_log!(
+                            LogLevel::DEBUG,
                             "mikrotik-api: add failed for {}/{}: {}",
-                            group,
-                            ip,
+                            job.key.0,
+                            job.key.1,
                             e
                         );
                         connection_ok = false;
                     }
                 }
             }
+        }
 
-            if !connection_ok {
-                break;
+        if connection_ok {
+            let removed = prune_local_cache(&local_cache);
+            if removed > 0 {
+                dns_log!(LogLevel::INFO, "mikrotik-api: add worker evicted {} cache entries", removed);
+            }
+            reconnect_delay = RECONNECT_MIN_DELAY_SECS;
+        } else {
+            dns_log!(LogLevel::DEBUG, "mikrotik-api: add worker connection error, will reconnect");
+            client = None;
+            sleep(Duration::from_secs(reconnect_delay)).await;
+            reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY_SECS);
+        }
+    }
+}
+
+/// Dedicated set worker. Owns its own RouterOS connection. Jobs with a cached
+/// `.id` go straight to `set`; jobs without one are resolved with `find` here.
+async fn set_worker(
+    mut rx: mpsc::Receiver<SetJob>,
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    local_cache: LocalCache,
+) {
+    let mut client: Option<RosClient> = None;
+    let mut reconnect_delay = RECONNECT_MIN_DELAY_SECS;
+
+    while let Some(jobs) = collect_set_batch(&mut rx).await {
+        if client.is_none() {
+            match RosClient::connect_and_login(&host, port, &username, &password).await {
+                Ok(c) => {
+                    client = Some(c);
+                    reconnect_delay = RECONNECT_MIN_DELAY_SECS;
+                }
+                Err(e) => {
+                    dns_log!(LogLevel::ERROR, "mikrotik-api: set worker connect failed: {}", e);
+                    sleep(Duration::from_secs(reconnect_delay)).await;
+                    reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY_SECS);
+                    continue;
+                }
             }
         }
 
-        // Refresh timeouts for entries that existed (Duplicate) but whose actual
-        // remaining timeout diverged too far from the desired value. RouterOS
-        // `add` leaves the old timeout in place, so we explicitly `set` it here.
-        if connection_ok {
-            let client_ref = client.as_ref().unwrap();
-            for ((group, ip), ttl, ip_path) in refresh_list {
-                match client_ref.find_entry_id(&ip_path, &group, &ip).await {
-                    Ok(Some(id)) => {
-                        if let Err(e) = client_ref.update_timeout(&ip_path, &id, ttl).await {
+        let now = Instant::now();
+        let mut resolved: Vec<(SetJob, String)> = Vec::with_capacity(jobs.len());
+        let mut connection_ok = true;
+        let mut updates = Vec::new();
+        let mut removals = Vec::new();
+
+        for job in jobs {
+            match job.entry_id.clone() {
+                Some(id) => {
+                    let usable = local_cache
+                        .lock()
+                        .unwrap()
+                        .get(&job.key)
+                        .map(|entry| {
+                            entry.remaining_ttl() > 0
+                                && entry.entry_id.as_deref() == Some(id.as_str())
+                        })
+                        .unwrap_or(false);
+                    if usable {
+                        resolved.push((job, id));
+                    } else {
+                        dns_log!(
+                            LogLevel::DEBUG,
+                            "mikrotik-api: cached entry expired, skip set for {}/{}",
+                            job.key.0,
+                            job.key.1
+                        );
+                        removals.push(job.key.clone());
+                    }
+                }
+                None => {
+                    let path = ip_path(job.qtype);
+                    match client.as_ref().unwrap().find_entry_id(path, &job.key.0, &job.key.1).await {
+                        Ok(Some(id)) => resolved.push((job, id)),
+                        Ok(None) => {
                             dns_log!(
-                                LogLevel::WARN,
-                                "mikrotik-api: update timeout failed for {}/{}: {}",
-                                group,
-                                ip,
-                                e
+                                LogLevel::DEBUG,
+                                "mikrotik-api: duplicate entry not found for {}/{}",
+                                job.key.0,
+                                job.key.1
+                            );
+                            // Remember the duplicate without an id for this TTL so
+                            // queries do not repeatedly trigger add + find.
+                            local_cache.lock().unwrap().insert(
+                                job.key.clone(),
+                                CacheEntry {
+                                    ttl: job.ttl,
+                                    added_at: now,
+                                    entry_id: None,
+                                },
                             );
                         }
-                    }
-                    Ok(None) => {
-                        // Entry is gone; it will be re-added on the next pass.
-                    }
-                    Err(e) => {
-                        dns_log!(
-                            LogLevel::WARN,
-                            "mikrotik-api: find entry failed for {}/{}: {}",
-                            group,
-                            ip,
-                            e
-                        );
+                        Err(e) => {
+                            if is_command_rejection(&e) {
+                                dns_log!(
+                                    LogLevel::DEBUG,
+                                    "mikrotik-api: find rejected for {}/{}: {}",
+                                    job.key.0,
+                                    job.key.1,
+                                    e
+                                );
+                            } else {
+                                dns_log!(
+                                    LogLevel::DEBUG,
+                                    "mikrotik-api: find failed for {}/{}: {}",
+                                    job.key.0,
+                                    job.key.1,
+                                    e
+                                );
+                                connection_ok = false;
+                            }
+                            removals.push(job.key.clone());
+                        }
                     }
                 }
             }
         }
 
-        // Update local cache only for successful entries (store ttl + timestamp)
-        let now = Instant::now();
-        for (key, ttl) in cache_updates {
-            local_cache.insert(key, (ttl, now));
-        }
+        if !resolved.is_empty() {
+            let entries: Vec<SetEntry<'_>> = resolved
+                .iter()
+                .map(|(job, id)| SetEntry {
+                    ip_path: ip_path(job.qtype),
+                    entry_id: id.as_str(),
+                    domain: &job.domain,
+                    ttl: job.ttl,
+                })
+                .collect();
 
-        // Periodically evict expired entries from local cache to bound memory.
-        let mut evict_count = 0;
-        local_cache.retain(|_, (ttl, added_at)| {
-            let remaining = ttl.saturating_sub(added_at.elapsed().as_secs() as u32);
-            if remaining > 0 {
-                true
-            } else {
-                evict_count += 1;
-                false
+            let results = client.as_ref().unwrap().pipeline_set(&entries).await;
+
+            for ((job, id), result) in resolved.iter().zip(results.iter()) {
+                match result {
+                    Ok(()) => updates.push((job.key.clone(), job.ttl, id.clone())),
+                    Err(e) => {
+                        if is_command_rejection(&e) {
+                            dns_log!(
+                                LogLevel::DEBUG,
+                                "mikrotik-api: set rejected for {}/{}: {}",
+                                job.key.0,
+                                job.key.1,
+                                e
+                            );
+                        } else {
+                            dns_log!(
+                                LogLevel::DEBUG,
+                                "mikrotik-api: set failed for {}/{}: {}",
+                                job.key.0,
+                                job.key.1,
+                                e
+                            );
+                            connection_ok = false;
+                        }
+                        removals.push(job.key.clone());
+                    }
+                }
             }
-        });
-        if evict_count > 0 {
-            dns_log!(LogLevel::INFO, "mikrotik-api: evicted {} expired local cache entries", evict_count);
-        }
-        // Safety net: if cache is still too large, clear it
-        if local_cache.len() > 100_000 {
-            local_cache.clear();
         }
 
-        // Handle connection errors — reconnect with exponential backoff
-        if !connection_ok {
-            dns_log!(LogLevel::WARN, "mikrotik-api: connection error, will reconnect");
+        {
+            let mut cache = local_cache.lock().unwrap();
+            for key in removals {
+                cache.remove(&key);
+            }
+            for (key, ttl, entry_id) in updates {
+                cache.insert(
+                    key,
+                    CacheEntry {
+                        ttl,
+                        added_at: now,
+                        entry_id: Some(entry_id),
+                    },
+                );
+            }
+        }
+
+        if connection_ok {
+            let removed = prune_local_cache(&local_cache);
+            if removed > 0 {
+                dns_log!(LogLevel::INFO, "mikrotik-api: set worker evicted {} cache entries", removed);
+            }
+            reconnect_delay = RECONNECT_MIN_DELAY_SECS;
+        } else {
+            dns_log!(LogLevel::DEBUG, "mikrotik-api: set worker connection error, will reconnect");
             client = None;
             sleep(Duration::from_secs(reconnect_delay)).await;
             reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY_SECS);
-        } else {
-            reconnect_delay = RECONNECT_MIN_DELAY_SECS;
         }
     }
+}
+
+fn is_command_rejection(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidInput
+}
+
+fn ip_path(qtype: i32) -> &'static str {
+    if qtype == DNS_T_A {
+        IPV4_PATH
+    } else {
+        IPV6_PATH
+    }
+}
+
+fn prune_local_cache(cache: &LocalCache) -> usize {
+    let mut cache = cache.lock().unwrap();
+    let before = cache.len();
+    cache.retain(|_, entry| entry.remaining_ttl() > 0);
+    let mut removed = before.saturating_sub(cache.len());
+    if cache.len() > LOCAL_CACHE_MAX_ENTRIES {
+        removed += cache.len();
+        cache.clear();
+    }
+    removed
 }
 
 fn is_valid_ip(ip: &str) -> bool {

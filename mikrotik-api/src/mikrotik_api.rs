@@ -2,10 +2,11 @@ use mikrotik_rs::{CommandBuilder, Event, MikrotikDevice};
 use std::io;
 use std::net::SocketAddr;
 
-/// Outcome of an add operation.
+/// Outcome of an add operation. `entry_id` is captured from RouterOS `!re`
+/// reply so TTL refresh can later use `set` without a separate `find`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AddOutcome {
-    Added,
+    Added { entry_id: Option<String> },
     Duplicate,
 }
 
@@ -14,6 +15,14 @@ pub struct PipelineEntry<'a> {
     pub ip_path: &'a str,
     pub list: &'a str,
     pub address: &'a str,
+    pub domain: &'a str,
+    pub ttl: u32,
+}
+
+/// A single entry for pipeline batch-set.
+pub struct SetEntry<'a> {
+    pub ip_path: &'a str,
+    pub entry_id: &'a str,
     pub domain: &'a str,
     pub ttl: u32,
 }
@@ -69,18 +78,23 @@ impl RosClient {
             .build();
 
         let mut rx = self.device.send_command(cmd).await.map_err(other_err)?;
+        let mut entry_id = None;
 
         while let Some(event) = rx.recv().await {
             match event {
-                Event::Done { .. } => return Ok(AddOutcome::Added),
-                Event::Trap { .. } => return Ok(AddOutcome::Duplicate),
+                Event::Reply { response, .. } => {
+                    if let Some(Some(id)) = response.attributes.get(".id") {
+                        entry_id = Some(id.clone());
+                    }
+                }
+                Event::Done { .. } => return Ok(AddOutcome::Added { entry_id }),
+                Event::Trap { response, .. } => return add_trap_outcome(&response.message),
                 Event::Fatal { .. } => {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         "fatal error from RouterOS",
                     ))
                 }
-                Event::Reply { .. } => {} // add may return reply with new item ID
                 Event::Empty { .. } => {}
             }
         }
@@ -136,17 +150,24 @@ impl RosClient {
 
         // Phase 2: Collect results from all receivers.
         for (i, mut rx) in receivers {
-            let mut outcome = Ok(AddOutcome::Added);
+            let mut outcome = Ok(AddOutcome::Added { entry_id: None });
             let mut got_response = false;
+            let mut entry_id = None;
 
             while let Some(event) = rx.recv().await {
                 match event {
+                    Event::Reply { response, .. } => {
+                        if let Some(Some(id)) = response.attributes.get(".id") {
+                            entry_id = Some(id.clone());
+                        }
+                    }
                     Event::Done { .. } => {
+                        outcome = Ok(AddOutcome::Added { entry_id });
                         got_response = true;
                         break;
                     }
-                    Event::Trap { .. } => {
-                        outcome = Ok(AddOutcome::Duplicate);
+                    Event::Trap { response, .. } => {
+                        outcome = add_trap_outcome(&response.message);
                         got_response = true;
                         break;
                     }
@@ -158,7 +179,6 @@ impl RosClient {
                         got_response = true;
                         break;
                     }
-                    Event::Reply { .. } => {} // ignore intermediate replies
                     Event::Empty { .. } => {}
                 }
             }
@@ -176,16 +196,100 @@ impl RosClient {
         results.into_iter().map(|r| r.unwrap()).collect()
     }
 
-    /// Find entry ID by list + address. Returns None if not found.
+    /// Pipeline batch-set: refresh timeout for entries whose RouterOS `.id` is
+    /// already known. Returns one result per entry, in the same order.
+    pub async fn pipeline_set(&self, entries: &[SetEntry<'_>]) -> Vec<io::Result<()>> {
+        let len = entries.len();
+        let mut results: Vec<Option<io::Result<()>>> = Vec::with_capacity(len);
+        results.resize_with(len, || None);
+
+        let mut receivers: Vec<(usize, _)> = Vec::with_capacity(len);
+        let mut connection_broken = false;
+
+        for (i, entry) in entries.iter().enumerate() {
+            if connection_broken {
+                results[i] = Some(Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "skipped: connection broken during pipeline",
+                )));
+                continue;
+            }
+
+            let ttl_str = entry.ttl.to_string();
+            let comment = format!("smartdns: {}", entry.domain);
+            let path = format!("{}/set", entry.ip_path);
+            let cmd = CommandBuilder::new()
+                .command(&path)
+                .attribute(".id", Some(entry.entry_id))
+                .attribute("timeout", Some(&ttl_str))
+                .attribute("comment", Some(&comment))
+                .build();
+
+            match self.device.send_command(cmd).await {
+                Ok(rx) => receivers.push((i, rx)),
+                Err(e) => {
+                    connection_broken = true;
+                    results[i] = Some(Err(other_err(e)));
+                }
+            }
+        }
+
+        for (i, mut rx) in receivers {
+            let mut outcome = Ok(());
+            let mut got_response = false;
+
+            while let Some(event) = rx.recv().await {
+                match event {
+                    Event::Done { .. } => {
+                        got_response = true;
+                        break;
+                    }
+                    Event::Trap { response, .. } => {
+                        outcome = Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("set rejected: {}", response.message),
+                        ));
+                        got_response = true;
+                        break;
+                    }
+                    Event::Fatal { .. } => {
+                        outcome = Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "fatal error from RouterOS",
+                        ));
+                        got_response = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            if !got_response {
+                outcome = Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "connection closed without response",
+                ));
+            }
+
+            results[i] = Some(outcome);
+        }
+
+        results.into_iter().map(|r| r.unwrap()).collect()
+    }
+
+    /// Find the exact RouterOS .id by list (SmartDNS group) + address.
+    /// RouterOS API query words are supported by /print only; the two query
+    /// words are ANDed in the order sent, and no local filtering is performed.
     pub async fn find_entry_id(
         &self,
         ip_path: &str,
         list: &str,
         address: &str,
     ) -> io::Result<Option<String>> {
-        let path = format!("{}/find", ip_path);
+        let path = format!("{}/print", ip_path);
         let cmd = CommandBuilder::new()
             .command(&path)
+            .attribute(".proplist", Some(".id"))
             .query_equal("list", list)
             .query_equal("address", address)
             .build();
@@ -201,7 +305,19 @@ impl RosClient {
                         // Continue draining to consume the Done event
                     }
                 }
-                Event::Trap { .. } | Event::Fatal { .. } | Event::Done { .. } => break,
+                Event::Trap { response, .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("query rejected: {}", response.message),
+                    ))
+                }
+                Event::Fatal { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "fatal error from RouterOS",
+                    ))
+                }
+                Event::Done { .. } => break,
                 _ => {}
             }
         }
@@ -209,6 +325,7 @@ impl RosClient {
     }
 
     /// Update timeout of an existing entry.
+    /// Used only as a recovery path alongside `find_entry_id`.
     pub async fn update_timeout(
         &self,
         ip_path: &str,
@@ -227,17 +344,35 @@ impl RosClient {
         let mut rx = self.device.send_command(cmd).await.map_err(other_err)?;
 
         while let Some(event) = rx.recv().await {
-            if matches!(
-                event,
-                Event::Done { .. } | Event::Trap { .. } | Event::Fatal { .. }
-            ) {
-                break;
+            match event {
+                Event::Done { .. } => return Ok(()),
+                Event::Trap { .. } | Event::Fatal { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "set command rejected by RouterOS",
+                    ))
+                }
+                _ => {}
             }
         }
-        Ok(())
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "connection closed without response",
+        ))
+    }
+}
+
+fn add_trap_outcome(message: &str) -> io::Result<AddOutcome> {
+    if message.to_ascii_lowercase().contains("already have such entry") {
+        Ok(AddOutcome::Duplicate)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("RouterOS trap: {}", message),
+        ))
     }
 }
 
 fn other_err(e: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, e.to_string())
+    io::Error::new(io::ErrorKind::ConnectionReset, e.to_string())
 }
